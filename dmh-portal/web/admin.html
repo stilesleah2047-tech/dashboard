@@ -565,9 +565,18 @@ async function api(action, body){
     // the CORS preflight that Apps Script cannot answer
     body: JSON.stringify(Object.assign({action}, body || {}, SESSION ? {token: SESSION.token} : {})),
   });
-  if (!res.ok) throw new Error('Server returned ' + res.status);
-  const out = await res.json();
-  if (!out.ok) throw new Error(out.error || 'Request failed');
+  // Read the server's explanation even when the HTTP status is an error.
+  // Validation errors belong in the drawer; do not discard them or log out.
+  const text = await res.text();
+  let out;
+  try { out = JSON.parse(text); }
+  catch (_) {
+    throw new Error('Server returned ' + res.status +
+      ' without a JSON response. Check the server or hosting logs.');
+  }
+  if (!res.ok || !out || !out.ok) {
+    throw new Error((out && out.error) || ('Server returned ' + res.status));
+  }
   return out;
 }
 
