@@ -467,6 +467,112 @@ async function throws(label, fn, match) {
       () => call('admin.tickStatus', { token: sarah.token }), /Administrator access only/);
   }
 
+  /* ── independent campaign pause/resume and persistent reporting ─────── */
+  {
+    const RealDate = Date;
+    let clock = new RealDate('2026-08-05T12:00:00Z');
+    const campaign = { clientId: 'SAF', campaignId: 'pause-regression',
+      name: 'Pause regression', budget: 3000, billing: 'cpm', rate: 1.5,
+      ctr: 0.03, startDate: '2026-08-01', endDate: '2026-08-15' };
+    global.Date = class extends RealDate {
+      constructor(...args) { super(...(args.length ? args : [clock.getTime()])); }
+    };
+    const mine = async id => (await store.listActuals('SAF')).filter(a => a.campaignId === id);
+    const sumSpend = rows => rows.reduce((s, r) => s + r.spend, 0);
+    const pause = (id, paused) => call('admin.campaignPaused', Object.assign({campaignId:id, paused}, A));
+    try {
+      await call('admin.saveCampaign', Object.assign({}, campaign, A));
+      await call('admin.saveCampaign', Object.assign({}, campaign,
+        {campaignId: 'running-sibling', name:'Running sibling'}, A));
+      const before = await mine(campaign.campaignId);
+      const siblingBefore = await mine('running-sibling');
+      ok('pause fixture contains positive delivery', sumSpend(before) > 0);
+      await throws('client cannot pause a campaign',
+        () => call('admin.campaignPaused', {token:mike.token, campaignId:campaign.campaignId, paused:true}), /Administrator/);
+      await throws('unknown campaign pause is refused', () => pause('missing', true), /not found/);
+      await throws('pause requires an explicit boolean',
+        () => call('admin.campaignPaused', Object.assign({campaignId:campaign.campaignId, paused:'false'}, A)), /true or false/);
+      await pause(campaign.campaignId, true);
+      const pausedLogin = await call('login', {email:'mike@safaricom.co.ke', password:'saf-test-pass'});
+      ok('client of paused campaign can still sign in', pausedLogin.clients.some(c=>c.id==='SAF'));
+      const report = await call('data', {token:mike.token, clientId:'SAF'});
+      ok('existing session can view paused and running campaigns',
+        report.campaigns.find(c=>c.id===campaign.campaignId).paused &&
+        !report.campaigns.find(c=>c.id==='running-sibling').paused);
+      await throws('pausing does not weaken client isolation',
+        () => call('data', {token:mike.token, clientId:'KCB'}), /do not have access/);
+      clock = new RealDate('2026-08-07T12:00:00Z');
+      await call('admin.simTick', A);
+      ok('paused campaign stays byte-for-byte frozen across days', JSON.stringify(await mine(campaign.campaignId))===JSON.stringify(before));
+      ok('another campaign for the same client keeps delivering', sumSpend(await mine('running-sibling'))>sumSpend(siblingBefore));
+      const status = await call('admin.tickStatus', A);
+      ok('tick monitoring marks only the paused campaign',
+        status.campaigns.find(c=>c.campaignId===campaign.campaignId).status==='paused' &&
+        status.campaigns.find(c=>c.campaignId==='running-sibling').status==='in-flight');
+      await call('admin.saveCampaign', Object.assign({}, campaign, {name:'Edited while paused'}, A));
+      ok('campaign edit preserves pause state and all delivered figures',
+        (await store.findCampaign(campaign.campaignId)).paused && JSON.stringify(await mine(campaign.campaignId))===JSON.stringify(before));
+      await pause(campaign.campaignId, true);
+      ok('repeated Pause is idempotent', JSON.stringify(await mine(campaign.campaignId))===JSON.stringify(before));
+      await pause(campaign.campaignId, false);
+      await call('admin.simTick', A);
+      ok('Resume starts at saved total, not elapsed flight total', sumSpend(await mine(campaign.campaignId))===sumSpend(before));
+      clock = new RealDate('2026-08-07T18:00:00Z');
+      await call('admin.simTick', A);
+      const resumed = await mine(campaign.campaignId);
+      ok('delivery grows after Resume', sumSpend(resumed)>sumSpend(before));
+      ok('paused dates are not back-filled', !resumed.some(r=>r.date==='2026-08-06'));
+      ok('days settled before Resume remain unchanged', JSON.stringify(resumed.filter(r=>r.date<'2026-08-07'))===JSON.stringify(before));
+      const resumeAt = (await store.findCampaign(campaign.campaignId)).simResumeAt;
+      await pause(campaign.campaignId, false);
+      ok('repeated Resume does not reset the resume boundary', (await store.findCampaign(campaign.campaignId)).simResumeAt===resumeAt);
+      // A second Pause/Resume on the same day must preserve its existing row.
+      await pause(campaign.campaignId, true);
+      clock = new RealDate('2026-08-07T20:00:00Z');
+      await call('admin.simTick', A);
+      ok('second pause also freezes results', JSON.stringify(await mine(campaign.campaignId))===JSON.stringify(resumed));
+      await pause(campaign.campaignId, false);
+      await call('admin.simTick', A);
+      ok('same-day Resume preserves existing same-day delivery', sumSpend(await mine(campaign.campaignId))===sumSpend(resumed));
+      clock = new RealDate('2026-08-07T23:00:00Z');
+      await call('admin.simTick', A);
+      const secondResume = await mine(campaign.campaignId);
+      ok('same-day Resume adds only new delivery', sumSpend(secondResume)>sumSpend(resumed));
+      await call('admin.saveCampaign', Object.assign({}, campaign, {name:'Edited after Resume'}, A));
+      ok('editing after Resume retains its saved baseline and older rows',
+        (await store.findCampaign(campaign.campaignId)).simResumeAt &&
+        JSON.stringify((await mine(campaign.campaignId)).filter(r=>r.date<'2026-08-07'))===JSON.stringify(before));
+      // Archive is client metadata only; old account-wide pause flags do not stop siblings.
+      await call('admin.clientActive', Object.assign({id:'SAF', active:false}, A));
+      const siblingArchive = sumSpend(await mine('running-sibling'));
+      clock = new RealDate('2026-08-08T12:00:00Z');
+      await call('admin.simTick', A);
+      ok('legacy client inactive flag does not pause its campaigns', sumSpend(await mine('running-sibling'))>siblingArchive);
+      const archivedLogin = await call('login',{email:'mike@safaricom.co.ke', password:'saf-test-pass'});
+      ok('archived client retains login and reporting scope', archivedLogin.clients.some(c=>c.id==='SAF'));
+      // Real reports still take precedence when ticking/resuming.
+      await call('admin.importActuals', Object.assign({rows:[{campaignId:campaign.campaignId,
+        date:'2026-08-08', impressions:1000, clicks:30, spend:1.5, downloads:0}]}, A));
+      await call('admin.simTick', A);
+      ok('simulation does not overwrite partner-reported results',
+        (await mine(campaign.campaignId)).find(a=>a.date==='2026-08-08').source==='partner-import');
+      // File-backed storage persists pause and resume state across process reloads.
+      const path = require('path');
+      const fs = require('fs');
+      const persistPath = path.join(__dirname, 'pause-state-test.json');
+      try {
+        const disk = memoryStore(persistPath); await disk.init();
+        await disk.upsertCampaign(await store.findCampaign(campaign.campaignId));
+        await disk.setCampaignDelivery(campaign.campaignId,{paused:true,pausedAt:clock.toISOString()});
+        await disk.close();
+        const reloaded = memoryStore(persistPath); await reloaded.init();
+        const persisted = await reloaded.findCampaign(campaign.campaignId);
+        ok('pause and resume baseline survive file-store reload', persisted.paused && persisted.simResumeAt && persisted.simResumeBaseline);
+        await reloaded.close();
+      } finally { if (fs.existsSync(persistPath)) fs.unlinkSync(persistPath); }
+    } finally { global.Date = RealDate; }
+  }
+
   /* ── disabling ─────────────────────────────────────────────────────── */
   await call('admin.userActive', Object.assign({ email: 'sarah@kcb.co.ke', active: false }, A));
   await throws('a disabled login stops working immediately',
@@ -476,8 +582,8 @@ async function throws(label, fn, match) {
     /cannot disable your own/);
 
   await call('admin.clientActive', Object.assign({ id: 'SAF', active: false }, A));
-  await throws('pausing a client blocks its logins',
-    () => call('data', { token: mike.token, clientId: 'SAF' }), /do not have access/);
+  const pausedReport = await call('data', { token: mike.token, clientId: 'SAF' });
+  ok('client archive keeps its reports accessible', pausedReport.ok && pausedReport.campaigns.length > 0);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
