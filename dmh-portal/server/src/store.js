@@ -111,6 +111,11 @@ function memoryStore(persistPath) {
       db.campaigns.push(row);
       return { created: true, campaignId: id };
     }),
+    setCampaignDelivery: w(async function (campaignId, state) {
+      const c = db.campaigns.find(c => String(c.campaignId) === String(campaignId));
+      if (!c) throw new Error('Campaign not found.');
+      Object.assign(c, clone(state));
+    }),
     deleteCampaign: w(async function (campaignId) {
       const id = String(campaignId);
       db.campaigns = db.campaigns.filter(c => String(c.campaignId) !== id);
@@ -232,6 +237,11 @@ function mongoStore(uri, dbName) {
         { $set: row, $setOnInsert: { createdAt: new Date().toISOString() } },
         { upsert: true });
       return { campaignId, created: !!res.upsertedCount, updated: !res.upsertedCount };
+    },
+    async setCampaignDelivery(campaignId, state) {
+      const res = await db.collection('campaigns').updateOne(
+        { campaignId: String(campaignId) }, { $set: state });
+      if (!res.matchedCount) throw new Error('Campaign not found.');
     },
     async deleteCampaign(campaignId) {
       const id = String(campaignId);
