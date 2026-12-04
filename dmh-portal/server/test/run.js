@@ -485,6 +485,17 @@ async function throws(label, fn, match) {
       await call('admin.saveCampaign', Object.assign({}, campaign,
         {campaignId: 'running-sibling', name:'Running sibling'}, A));
       const before = await mine(campaign.campaignId);
+      await call('admin.saveCampaign', Object.assign({}, campaign,
+        {campaignId:'audience-regression', name:'Custom audience', audience:777777}, A));
+      const audienceReport = await call('data', {token:mike.token, clientId:'SAF'});
+      ok('uploaded custom audience handling is preserved',
+        audienceReport.campaigns.find(c=>c.id==='audience-regression').audience === 777777);
+      await call('admin.importActuals', Object.assign({rows:[{campaignId:'audience-regression',
+        date:'2026-08-05', impressions:2000, clicks:60, spend:3, downloads:0, reach:900}]}, A));
+      const reachReport = await call('data', {token:mike.token, clientId:'SAF'});
+      const importedRows = reachReport.campaigns.find(c=>c.id==='audience-regression').rows;
+      ok('uploaded partner reach remains in dashboard row element 5',
+        importedRows[importedRows.length-1][5] === 900);
       const siblingBefore = await mine('running-sibling');
       ok('pause fixture contains positive delivery', sumSpend(before) > 0);
       await throws('client cannot pause a campaign',
@@ -517,10 +528,17 @@ async function throws(label, fn, match) {
       await pause(campaign.campaignId, false);
       await call('admin.simTick', A);
       ok('Resume starts at saved total, not elapsed flight total', sumSpend(await mine(campaign.campaignId))===sumSpend(before));
+      const reachBefore = before[before.length - 1].reach;
+      const immediateResume = await mine(campaign.campaignId);
+      ok('Resume carries saved reach without adding paused days',
+        immediateResume[immediateResume.length - 1].reach === reachBefore);
       clock = new RealDate('2026-08-07T18:00:00Z');
       await call('admin.simTick', A);
       const resumed = await mine(campaign.campaignId);
       ok('delivery grows after Resume', sumSpend(resumed)>sumSpend(before));
+      ok('reach grows only after active delivery resumes', resumed[resumed.length - 1].reach > reachBefore);
+      const unpausedReach = plan.reachAt((await store.findCampaign(campaign.campaignId)).plan, '2026-08-07');
+      ok('resumed reach excludes paused calendar days', resumed[resumed.length - 1].reach < unpausedReach);
       ok('paused dates are not back-filled', !resumed.some(r=>r.date==='2026-08-06'));
       ok('days settled before Resume remain unchanged', JSON.stringify(resumed.filter(r=>r.date<'2026-08-07'))===JSON.stringify(before));
       const resumeAt = (await store.findCampaign(campaign.campaignId)).simResumeAt;
@@ -534,6 +552,9 @@ async function throws(label, fn, match) {
       await pause(campaign.campaignId, false);
       await call('admin.simTick', A);
       ok('same-day Resume preserves existing same-day delivery', sumSpend(await mine(campaign.campaignId))===sumSpend(resumed));
+      const sameDayResume = await mine(campaign.campaignId);
+      ok('same-day Resume preserves cumulative unique reach',
+        sameDayResume[sameDayResume.length - 1].reach === resumed[resumed.length - 1].reach);
       clock = new RealDate('2026-08-07T23:00:00Z');
       await call('admin.simTick', A);
       const secondResume = await mine(campaign.campaignId);
@@ -582,8 +603,8 @@ async function throws(label, fn, match) {
     /cannot disable your own/);
 
   await call('admin.clientActive', Object.assign({ id: 'SAF', active: false }, A));
-  const pausedReport = await call('data', { token: mike.token, clientId: 'SAF' });
-  ok('client archive keeps its reports accessible', pausedReport.ok && pausedReport.campaigns.length > 0);
+  const archivedReport = await call('data', { token: mike.token, clientId: 'SAF' });
+  ok('archiving a client keeps reports accessible', archivedReport.ok && archivedReport.campaigns.length > 0);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
