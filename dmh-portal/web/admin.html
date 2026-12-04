@@ -143,6 +143,18 @@ td.right, th.right{text-align:right}
   tr{break-inside:avoid}
 }
 
+
+/* Report-only print fit */
+@media print{
+  @page{size:A4 landscape; margin:12mm}
+  #report .table-scroll{overflow:visible}
+  #report table{width:100%;table-layout:fixed;min-width:0}
+  #report th,#report td{white-space:normal;overflow-wrap:anywhere;font-size:9px;padding:7px 5px}
+  #report th:first-child,#report td:first-child{width:20%}
+  #report thead{display:table-header-group}
+  #report tfoot{display:table-row-group}
+}
+
 /* live calculator */
 .calc{background:#F1F4FE; border:1px solid #D9E1FB; border-radius:var(--radius-sm);
   padding:14px 15px; margin-bottom:16px}
@@ -297,7 +309,7 @@ textarea:hover{border-color:#CBD3E2}
   <section class="panel" id="viewReports" hidden>
     <div class="panel-head">
       <h2 class="panel-title">Campaign report</h2>
-      <span class="panel-note">Full-flight totals for one client, ready to send</span>
+      <span class="panel-note">Delivered totals for one client, ready to send</span>
     </div>
     <div class="report-controls">
       <div class="f" style="margin:0;min-width:220px">
@@ -321,7 +333,7 @@ textarea:hover{border-color:#CBD3E2}
     </div>
     <div class="empty" id="rpEmpty">
       <b>Pick a client and build their report</b>
-      Cumulative projected against whatever delivery has been imported.
+      Delivered impressions, clicks, spend, reach and frequency for the period you choose.
     </div>
     <div id="report" hidden></div>
   </section>
@@ -355,7 +367,7 @@ textarea:hover{border-color:#CBD3E2}
       budget and rate; this figure is the account total used for the pacing bar.
     </div>
     <div class="f check">
-      <input type="checkbox" id="cdActive" checked><label for="cdActive" style="margin:0;text-transform:none;letter-spacing:0;font-size:13.5px;color:var(--ink)">Active — their logins work</label>
+      <input type="checkbox" id="cdActive" checked><label for="cdActive" style="margin:0;text-transform:none;letter-spacing:0;font-size:13.5px;color:var(--ink)">Active client record — does not pause campaigns or block logins</label>
     </div>
   </div>
   <div class="drawer-foot">
@@ -698,6 +710,12 @@ function demoApi(action, body){
       if (SESSION && u.email === SESSION.email && body.active === false) return fail('You cannot disable your own login.');
       u.active = body.active !== false; return resolve({ok:true});
     }
+    if (action === 'admin.campaignPaused') {
+      const c = DEMO.campaigns.find(c => String(c.campaignId) === String(body.campaignId));
+      if (!c) return fail('Campaign not found.');
+      c.paused = body.paused === true;
+      return resolve({ok:true, campaignId:c.campaignId, paused:c.paused});
+    }
     fail('Unknown action');
   }, 240));
 }
@@ -793,10 +811,10 @@ function paintClients(){
       <td><b>${esc(c.name)}</b><div class="sub">${esc(c.partner || '')}</div></td>
       <td>${campaignCell(c)}</td>
       <td class="right">${c.budget ? esc(c.currency) + ' ' + nfMoney.format(c.budget) : '<span class="sub">—</span>'}</td>
-      <td><span class="pill ${c.active ? 'on' : 'off'}">${c.active ? 'Active' : 'Paused'}</span></td>
+      <td><span class="pill ${c.active ? 'on' : 'off'}">${c.active ? 'Active' : 'Archived'}</span></td>
       <td><div class="rowacts">
         <button class="btn-ghost btn-sm" data-edit-client="${esc(c.id)}">Edit</button>
-        <button class="btn-ghost btn-sm" data-toggle-client="${esc(c.id)}">${c.active ? 'Pause' : 'Activate'}</button>
+        <button class="btn-ghost btn-sm" data-toggle-client="${esc(c.id)}">${c.active ? 'Archive' : 'Activate'}</button>
       </div></td>
     </tr>`).join('');
 }
@@ -848,7 +866,7 @@ function paintCampaigns(){
   $('campaignRows').innerHTML = CAMPAIGNS.map(c => {
     const client = CLIENTS.find(x => x.id === c.clientId);
     const t = c.targets || {};
-    const status = c.endDate < today ? ['off','Ended'] : c.startDate > today ? ['warn','Scheduled'] : ['on','Live'];
+    const status = c.paused ? ['warn','Paused'] : c.endDate < today ? ['off','Ended'] : c.startDate > today ? ['warn','Scheduled'] : ['on','Live'];
     // Delivery column: simulated data is always auto-generated on save.
     // When no partner import exists yet, show the import button instead of day count.
     const hasPartnerImport = c.hasPartnerImport;
@@ -866,6 +884,7 @@ function paintCampaigns(){
       <td class="right">${nfMoney.format(t.impressions || 0)}<div class="sub">impressions</div></td>
       <td>${delivery}</td>
       <td><div class="rowacts">
+        <button class="btn-ghost btn-sm" data-toggle-campaign="${esc(c.campaignId)}">${c.paused ? 'Resume' : 'Pause'}</button>
         <button class="btn-ghost btn-sm" data-edit-campaign="${esc(c.campaignId)}">Edit</button>
         <button class="btn-ghost btn-sm" data-del-campaign="${esc(c.campaignId)}">Delete</button>
       </div></td>
@@ -929,7 +948,7 @@ document.addEventListener('click', async e => {
   try{
     await api('admin.clientActive', {id:c.id, active: !c.active});
     await refreshAll();
-    toast(c.active ? `${c.id} paused — their logins are blocked.` : `${c.id} active again.`);
+    toast(c.active ? `${c.id} archived — campaigns and client reporting access are unchanged.` : `${c.id} active again.`);
   }catch(err){ toast(err.message); }
 });
 
@@ -982,7 +1001,7 @@ function ratios(a, billing){
     cpm: a.impressions ? a.spend / a.impressions * 1000 : 0,
     cpc: a.clicks ? a.spend / a.clicks : 0,
     cpd: a.downloads ? a.spend / a.downloads : 0,
-    results: billing === 'cpd' ? a.downloads : a.clicks,
+    results: ['cpi','cpd'].includes(billingOf(billing)) ? a.downloads : a.clicks,
   });
 }
 
@@ -1010,132 +1029,194 @@ async function buildReport(){
   if (!client){ toast('Create a client first.'); return; }
   const scope = $('rpScope').value;
   const toDateOnly = $('rpPeriod').value === 'todate';
-  const today = new Date().toISOString().slice(0,10);
+  let today = new Date().toISOString().slice(0,10);
 
   let campaigns = CAMPAIGNS.filter(c => c.clientId === clientId);
   if (scope) campaigns = campaigns.filter(c => c.campaignId === scope);
   if (!campaigns.length){ toast('That client has no campaigns yet.'); return; }
 
-  // Live: pull the real daily series. Demo: derive the plan curve and use the
-  // stored delivered totals.
+  // Live: pull the real daily series. Demo: use the stored delivered totals.
   let live = null;
   if (CONFIG.apiUrl){
-    try { live = await api('data', {clientId}); }
+    try { live = await api('data', {clientId}); today = live.today || today; }
     catch (err){ toast(err.message); return; }
   }
 
   const rows = campaigns.map(c => {
-    const plan = zero(), planToDate = zero(), del = zero();
+    const del = zero(), ptd = zero();
+    let reach = null, audience = null, source = 'Not available', lastDate = null;
+
     if (live){
       const lc = (live.campaigns || []).find(x => String(x.id) === String(c.campaignId));
       const d0 = new Date(live.startDate + 'T00:00:00Z');
       const dateAt = i => new Date(d0.getTime() + i*86400000).toISOString().slice(0,10);
-      for (const p of (lc ? lc.plan : [])){
-        const date = dateAt(p[0]);
-        const row = {impressions:p[1], clicks:p[2], spend:p[3], downloads:p[4]};
-        if (!toDateOnly || date <= today) addTo(plan, row);
-        if (date <= today) addTo(planToDate, row);
-      }
+      source = lc ? (lc.hasSimulated && lc.hasPartnerReport ? 'Mixed: simulated / partner import'
+        : lc.hasSimulated ? 'Simulated delivery' : lc.hasPartnerReport ? 'Partner import' : 'Unspecified feed') : 'Not available';
+      for (const row of (lc ? lc.plan || [] : [])) if (dateAt(row[0]) <= today)
+        addTo(ptd, {impressions:reportNumber(row[1]), clicks:reportNumber(row[2]), spend:reportNumber(row[3]), downloads:reportNumber(row[4])});
+      let toIdx = null, fromIdx = null;
       for (const r of (lc ? lc.rows : [])){
         const date = dateAt(r[0]);
         if (toDateOnly && date > today) continue;
-        addTo(del, {impressions:r[1], clicks:r[2], spend:r[3], downloads:r[4]});
+        addTo(del, {impressions:reportNumber(r[1]), clicks:reportNumber(r[2]), spend:reportNumber(r[3]), downloads:reportNumber(r[4])});
+        if (!lastDate || date > lastDate) lastDate = date;
+        toIdx = toIdx == null ? r[0] : Math.max(toIdx, r[0]);
+        fromIdx = fromIdx == null ? r[0] : Math.min(fromIdx, r[0]);
       }
-    } else {
-      for (const p of planRows(c)){
-        if (!toDateOnly || p.date <= today) addTo(plan, p);
-        if (p.date <= today) addTo(planToDate, p);
+      // Reach is a running cumulative total on the feed, so the period's reach
+      // is the difference between two readings — never a sum of daily values.
+      if (lc && toIdx != null){
+        const end = cumReachAt(lc, toIdx);
+        const before = fromIdx > 0 ? cumReachAt(lc, fromIdx - 1) : 0;
+        if (end != null && (before == null || end >= before)) reach = end - (before || 0);
       }
-      if (c.delivered) Object.assign(del, c.delivered);
+      audience = lc ? reportNullable(lc.audience) : null;
+      if (!(audience > 0)) audience = null;
+    } else if (c.delivered){
+      Object.assign(del, c.delivered);
+      source = 'Demo totals';
+      audience = reportNullable(c.audience);
+      // Demo totals have no date-level reach; do not manufacture one.
+      for (const row of planRows(c)) if (row.date <= today) addTo(ptd, row);
     }
-    return {c, plan: ratios(plan, c.billing), planToDate: ratios(planToDate, c.billing),
-      delivered: ratios(del, c.billing),
-      pacing: planToDate.impressions ? del.impressions / planToDate.impressions * 100 : null};
+
+    const d = ratios(del, c.billing);
+    d.reach = reach;
+    d.freq = (reach != null && reach > 0 && del.impressions) ? del.impressions / reach : null;
+    d.audience = audience;
+    d.reachPct = (reach != null && audience) ? reach / audience * 100 : null;
+    d.cpc = del.clicks > 0 ? del.spend / del.clicks : null;
+    d.cpm = del.impressions > 0 ? del.spend / del.impressions * 1000 : null;
+    d.cpa = del.downloads > 0 ? del.spend / del.downloads : null;
+    return {c, delivered: d, source, lastDate, ptd,
+      pacing: ptd.impressions > 0 ? del.impressions / ptd.impressions * 100 : null};
   });
 
-  const sum = key => {
-    const a = zero();
-    for (const r of rows){ a.impressions += r[key].impressions; a.clicks += r[key].clicks;
-      a.spend += r[key].spend; a.downloads += r[key].downloads; }
-    a.days = Math.max(...rows.map(r => r[key].days), 0);
-    return ratios(a, rows[0].c.billing);
-  };
-  const totals = {plan: sum('plan'), planToDate: sum('planToDate'), delivered: sum('delivered')};
-  totals.pacing = totals.planToDate.impressions
-    ? totals.delivered.impressions / totals.planToDate.impressions * 100 : null;
+  // Client totals. Reach is added per campaign: a person who saw two of the
+  // campaigns is counted in both, because only the partner can de-duplicate
+  // across campaigns — the footnote says so in words.
+  const T = zero();
+  let reachSum = 0, audSum = 0, completeReach = true, completeAudience = true, active = 0;
+  for (const r of rows){
+    const d = r.delivered;
+    T.impressions += d.impressions; T.clicks += d.clicks;
+    T.spend += d.spend; T.downloads += d.downloads;
+    T.results = (T.results || 0) + d.results;
+    if (d.days > 0){
+      active++;
+      if (d.reach == null) completeReach = false; else reachSum += d.reach;
+      if (!(d.audience > 0)) completeAudience = false; else audSum += d.audience;
+    }
+  }
+  T.days = Math.max(...rows.map(r => r.delivered.days), 0);
+  const totals = ratios(T, rows[0].c.billing);
+  totals.results = T.results || 0;
+  totals.reach = active && completeReach ? reachSum : null;
+  totals.freq = totals.reach > 0 ? T.impressions / totals.reach : null;
+  totals.audience = active && completeAudience ? audSum : null;
+  totals.reachPct = totals.reach != null && totals.audience > 0 ? totals.reach / totals.audience * 100 : null;
+  totals.cpc = T.clicks > 0 ? T.spend / T.clicks : null;
+  totals.cpm = T.impressions > 0 ? T.spend / T.impressions * 1000 : null;
+  totals.cpa = T.downloads > 0 ? T.spend / T.downloads : null;
+  const targetToDate = rows.reduce((sum, r) => sum + r.ptd.impressions, 0);
+  totals.pacing = targetToDate > 0 ? T.impressions / targetToDate * 100 : null;
 
-  REPORT = {client, rows, totals, scope, toDateOnly,
+  REPORT = {client, rows, totals: {delivered: totals}, scope, toDateOnly,
     from: rows.map(r => r.c.startDate).sort()[0],
     to: rows.map(r => r.c.endDate).sort().slice(-1)[0],
-    generated: new Date()};
+    today, generated: new Date()};
   paintReport();
   $('rpPrint').disabled = false; $('rpCsv').disabled = false;
 }
 $('rpBuild').addEventListener('click', buildReport);
 
-function paceClass(v){ return v == null ? '' : v < 90 ? ' under' : v > 110 ? ' over' : ' on'; }
+const reportNullable = v => {
+  if (v == null || String(v).trim() === '') return null;
+  const n = Number(String(v).replace(/[,\s]/g, ''));
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+const reportNumber = v => reportNullable(v) || 0;
 const money2 = v => v.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+const freqOf = v => v == null ? '—' : v.toFixed(2);
+const audPctOf = v => v == null ? '—' : v.toFixed(1) + '%';
+
+/** Cumulative unique reach reported for a campaign as of day index `idx`. */
+function cumReachAt(lc, idx){
+  let best = null;
+  for (const row of (lc && lc.rows) || [])
+    if (row[0] <= idx && (!best || row[0] > best[0])) best = row;
+  // A latest row without reach is missing data, not the previous day's total.
+  return best ? reportNullable(best[5]) : null;
+}
+
 
 function paintReport(){
   const R = REPORT, box = $('report');
   $('rpEmpty').hidden = true; box.hidden = false;
   const anyDelivery = R.rows.some(r => r.delivered.days > 0);
-  const period = R.toDateOnly ? 'Start of flight to ' + R.generated.toISOString().slice(0,10)
+  const period = R.toDateOnly ? 'Start of flight to ' + R.today
                               : R.from + ' to ' + R.to;
 
-  const stat = (k, v, n, proj) =>
-    `<div class="rp-stat${proj ? ' proj' : ''}"><div class="k">${k}</div><div class="v">${v}</div>` +
+  const stat = (k, v, n) =>
+    `<div class="rp-stat"><div class="k">${k}</div><div class="v">${v}</div>` +
     (n ? `<div class="n">${n}</div>` : '') + '</div>';
 
-  const T = R.totals;
+  const T = R.totals.delivered;
+  const currency = R.client.currency || 'USD';
+  const cost = v => v == null ? '—' : esc(currency) + ' ' + money2(v);
+  const lastDate = R.rows.map(r => r.lastDate).filter(Boolean).sort().slice(-1)[0];
   const stats = [
-    stat('Projected impressions', nfMoney.format(T.plan.impressions), 'whole flight', true),
-    stat('Projected clicks', nfMoney.format(T.plan.clicks), 'at ' + (T.plan.ctr || 0).toFixed(2) + '% CTR', true),
-    stat('Projected spend', '$' + money2(T.plan.spend), 'budget committed', true),
-    stat('Projected CPC', '$' + (T.plan.cpc || 0).toFixed(4), 'implied', true),
+    stat('Impressions', nfMoney.format(T.impressions), 'recorded delivery'),
+    stat('Clicks', nfMoney.format(T.clicks),
+         T.ctr == null ? '' : T.ctr.toFixed(2) + '% CTR'),
+    stat('Spend', cost(T.spend), 'currency: ' + esc(currency)),
+    stat('Conversions', nfMoney.format(T.downloads), 'installs / downloads'),
+    stat('CTR', audPctOf(T.ctr), 'clicks / impressions'),
+    stat('Reach', T.reach == null ? '—' : nfMoney.format(T.reach), R.rows.length > 1 ? 'sum of campaign reach' : 'cumulative reach'),
+    stat('Frequency', freqOf(T.freq), 'impressions per person'),
+    stat('Audience %', audPctOf(T.reachPct),
+         T.audience == null ? '' : 'of ' + nfMoney.format(T.audience) + ' audience'),
   ];
-  if (anyDelivery){
-    stats.push(
-      stat('Delivered impressions', nfMoney.format(T.delivered.impressions), 'reported by partner'),
-      stat('Delivered clicks', nfMoney.format(T.delivered.clicks),
-           T.delivered.ctr == null ? '' : T.delivered.ctr.toFixed(2) + '% CTR'),
-      stat('Delivered spend', '$' + money2(T.delivered.spend), ''),
-      stat('Pacing', T.pacing == null ? '—' : T.pacing.toFixed(1) + '%', 'of projection to date'));
-  }
 
   const outcomes = [...new Set(R.rows.map(r => (BILLING[billingOf(r.c.billing)] || BILLING.cpm).label))];
   const outcomeWord = outcomes.length === 1 ? outcomes[0] : 'Results';
-  const head = ['Campaign', 'Flight', 'Impressions PROJECTED', 'Clicks PROJECTED', 'Spend PROJECTED'];
-  if (anyDelivery) head.push('Impressions delivered', 'Clicks delivered', 'Spend delivered', 'Pacing');
+  const head = ['Campaign', 'Flight', 'Impressions', 'Clicks', 'Conversions', 'Spend (' + esc(currency) + ')', 'Reach', 'Frequency', 'Audience %'];
 
   const body = R.rows.map(r => {
-    const cells = [
+    const d = r.delivered;
+    return '<tr>' + [
       `<td><b>${esc(r.c.name)}</b><div class="sub">${esc(r.c.campaignId)} · ${esc(String(r.c.billing).toUpperCase())} at ${esc(r.c.rate)}</div></td>`,
       `<td>${esc(r.c.startDate)}<div class="sub">to ${esc(r.c.endDate)}</div></td>`,
-      `<td class="right proj">${nfMoney.format(r.plan.impressions)}</td>`,
-      `<td class="right proj">${nfMoney.format(r.plan.clicks)}</td>`,
-      `<td class="right proj">${money2(r.plan.spend)}</td>`,
-    ];
-    if (anyDelivery) cells.push(
-      `<td class="right">${nfMoney.format(r.delivered.impressions)}</td>`,
-      `<td class="right">${nfMoney.format(r.delivered.clicks)}</td>`,
-      `<td class="right">${money2(r.delivered.spend)}</td>`,
-      `<td class="right"><span class="rp-pace${paceClass(r.pacing)}">${r.pacing == null ? '—' : r.pacing.toFixed(1) + '%'}</span></td>`);
-    return '<tr>' + cells.join('') + '</tr>';
+      `<td class="right">${nfMoney.format(d.impressions)}</td>`,
+      `<td class="right">${nfMoney.format(d.clicks)}</td>`,
+      `<td class="right">${nfMoney.format(d.downloads)}</td>`,
+      `<td class="right">${money2(d.spend)}</td>`,
+      `<td class="right">${d.reach == null ? '—' : nfMoney.format(d.reach)}</td>`,
+      `<td class="right">${freqOf(d.freq)}</td>`,
+      `<td class="right">${audPctOf(d.reachPct)}</td>`,
+    ].join('') + '</tr>';
   }).join('');
 
   const totalCells = [
     '<td><b>Total</b></td>', '<td></td>',
-    `<td class="right proj"><b>${nfMoney.format(T.plan.impressions)}</b></td>`,
-    `<td class="right proj"><b>${nfMoney.format(T.plan.clicks)}</b></td>`,
-    `<td class="right proj"><b>${money2(T.plan.spend)}</b></td>`,
+    `<td class="right"><b>${nfMoney.format(T.impressions)}</b></td>`,
+    `<td class="right"><b>${nfMoney.format(T.clicks)}</b></td>`,
+    `<td class="right"><b>${nfMoney.format(T.downloads)}</b></td>`,
+    `<td class="right"><b>${money2(T.spend)}</b></td>`,
+    `<td class="right"><b>${T.reach == null ? '—' : nfMoney.format(T.reach)}</b></td>`,
+    `<td class="right"><b>${freqOf(T.freq)}</b></td>`,
+    `<td class="right"><b>${audPctOf(T.reachPct)}</b></td>`,
   ];
-  if (anyDelivery) totalCells.push(
-    `<td class="right"><b>${nfMoney.format(T.delivered.impressions)}</b></td>`,
-    `<td class="right"><b>${nfMoney.format(T.delivered.clicks)}</b></td>`,
-    `<td class="right"><b>${money2(T.delivered.spend)}</b></td>`,
-    `<td class="right"><span class="rp-pace${paceClass(T.pacing)}"><b>${T.pacing == null ? '—' : T.pacing.toFixed(1) + '%'}</b></span></td>`);
 
+  const efficiencyHead = ['Campaign','Results','CTR %','CPM','CPC','Cost / conversion','Pacing %','Data source'];
+  const efficiency = R.rows.map(r => {
+    const d = r.delivered;
+    const word = BILLING[billingOf(r.c.billing)].label;
+    const values = [esc(r.c.name), nfMoney.format(d.results) + ' ' + esc(word.toLowerCase()),
+      audPctOf(d.ctr), cost(d.cpm), cost(d.cpc), cost(d.cpa), audPctOf(r.pacing), esc(r.source)];
+    return '<tr>' + values.map((v,i) => '<td' + (i > 0 && i < 7 ? ' class="right"' : '') + '>' + v + '</td>').join('') + '</tr>';
+  }).join('');
+  const sources = [...new Set(R.rows.map(r => r.source))].join('; ');
   box.innerHTML = `
     <div class="rp-head">
       <div class="rp-brand"><div class="mark">DM</div>
@@ -1143,30 +1224,35 @@ function paintReport(){
         <div class="rp-sub">Campaign report · ${esc(R.client.partner || 'Phoenix Ads')}</div></div></div>
       <div class="rp-meta">
         <div><b>${esc(period)}</b></div>
+        <div>Data through ${esc(lastDate || 'not available')}</div>
         <div>${R.rows.length} campaign${R.rows.length === 1 ? '' : 's'}</div>
         <div>Prepared ${R.generated.toISOString().slice(0,10)} by Digital Media Hawkers</div>
       </div>
     </div>
-    <div class="rp-disc"><span class="m">Projected</span>
-      <span><b>Columns and figures marked projected are a forecast.</b> They are modelled from the
-      campaign budget and the contracted rate at an expected click-through rate — what the buy is
-      expected to deliver, not a measurement of what it did.
-      ${anyDelivery
-        ? 'Figures marked delivered are reported by ' + esc(R.client.partner || 'the media partner') + '. Pacing compares the two.'
-        : 'No delivery has been imported for these campaigns yet, so this report is a plan only.'}</span></div>
+    <div class="rp-disc"><span class="m">Data source</span><span>${esc(sources)}. Simulated delivery is modelled, not independently measured partner delivery. Missing reach or audience values are shown as a dash.</span></div>
     <div class="rp-grid">${stats.join('')}</div>
     <h3 class="rp-h3">By campaign</h3>
     <div class="table-scroll"><table>
-      <thead><tr>${head.map((h,i) => `<th class="${i>=2 && i<=4 ? 'proj ' : ''}${i>=2 ? 'right' : ''}">${h}</th>`).join('')}</tr></thead>
+      <thead><tr>${head.map((h,i) => `<th class="${i>=2 ? 'right' : ''}">${h}</th>`).join('')}</tr></thead>
       <tbody>${body}</tbody>
       <tfoot><tr>${totalCells.join('')}</tr></tfoot>
+    </table></div>
+    <h3 class="rp-h3">Performance and efficiency</h3>
+    <div class="table-scroll"><table>
+      <thead><tr>${efficiencyHead.map(h => '<th>' + h + '</th>').join('')}</tr></thead>
+      <tbody>${efficiency}</tbody>
     </table></div>
     <div class="rp-foot">
       Result is counted as clicks on CPM and CPC buys, installs on CPI buys and downloads on CPD buys.
       This report covers ${esc(outcomeWord.toLowerCase())} as the outcome.
-      Projected daily figures are generated from the budget using the campaign's pacing shape and
-      sum exactly to the flight totals.
-      ${anyDelivery ? 'Delivered figures are whatever has been imported to date and may lag the partner\'s own dashboard.' : ''}
+      ${anyDelivery
+        ? 'Figures are recorded delivery from the API; their provenance is listed above.'
+        : 'No delivery has been reported for these campaigns in this period, so the figures read zero.'}
+      Reach counts different people, not impressions: a person served the ad four times is counted once,
+      so cumulative readings are subtracted rather than summed day by day. For partial periods this measures newly reached people, not all repeat viewers within the period. Frequency follows the portal formula: period impressions divided by that reach. Pacing compares impressions with the internal delivery schedule to date; no forecast totals are displayed.
+      ${R.rows.length > 1
+        ? 'The total adds each campaign\'s own reach; someone who saw two of these campaigns is counted in both, because only the partner can de-duplicate across campaigns. Total frequency and Audience % use these campaign sums, not a de-duplicated client audience.'
+        : ''}
     </div>`;
 }
 
@@ -1174,25 +1260,51 @@ $('rpPrint').addEventListener('click', () => window.print());
 $('rpCsv').addEventListener('click', () => {
   if (!REPORT) return;
   const R = REPORT;
-  const head = ['Campaign','Campaign ID','Billing','Rate','Flight start','Flight end',
-    'Impressions PROJECTED','Clicks PROJECTED','Spend PROJECTED','CTR PROJECTED %','CPC PROJECTED',
-    'Impressions delivered','Clicks delivered','Spend delivered','CTR delivered %','Pacing % of projection to date'];
-  const body = R.rows.map(r => [r.c.name, r.c.campaignId, r.c.billing, r.c.rate, r.c.startDate, r.c.endDate,
-    r.plan.impressions, r.plan.clicks, r.plan.spend.toFixed(2),
-    r.plan.ctr == null ? '' : r.plan.ctr.toFixed(2), r.plan.cpc.toFixed(4),
-    r.delivered.impressions, r.delivered.clicks, r.delivered.spend.toFixed(2),
-    r.delivered.ctr == null ? '' : r.delivered.ctr.toFixed(2),
-    r.pacing == null ? '' : r.pacing.toFixed(1)]);
+  const head = ['Campaign','Campaign ID','Billing','Rate','Flight start','Flight end','Currency',
+    'Impressions','Clicks','Conversions','Results','Spend','CTR %','CPM','CPC','Cost per conversion',
+    'Reach','Frequency','Audience','Audience %','Pacing %','Data source','Data through'];
+  const body = R.rows.map(r => {
+    const d = r.delivered;
+    const numeric = v => v == null ? '' : Number(v.toFixed(4));
+    return [r.c.name, r.c.campaignId, r.c.billing, r.c.rate, r.c.startDate, r.c.endDate,
+      R.client.currency || 'USD', d.impressions, d.clicks, d.downloads, d.results,
+      numeric(d.spend), numeric(d.ctr), numeric(d.cpm), numeric(d.cpc), numeric(d.cpa),
+      d.reach == null ? '' : d.reach, numeric(d.freq), d.audience == null ? '' : d.audience,
+      numeric(d.reachPct), numeric(r.pacing), r.source, r.lastDate || ''];
+  });
   const banner = [[R.client.name + ' — campaign report'],
-    ['Period: ' + (R.toDateOnly ? 'start of flight to ' + R.generated.toISOString().slice(0,10) : R.from + ' to ' + R.to)],
-    ['Columns marked PROJECTED are modelled from budget and rate. They are a forecast, not measured delivery.'],
-    ['Columns marked delivered are reported by ' + (R.client.partner || 'the media partner') + '.'], []];
-  const csv = [...banner, head, ...body]
-    .map(l => l.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+    ['Period: ' + (R.toDateOnly ? 'start of flight to ' + R.today : R.from + ' to ' + R.to)],
+    ['Data source is listed per campaign. Simulated delivery is modelled, not independently measured.'],
+    ['Reach uses cumulative readings; campaign reach is not de-duplicated across campaigns.'], []];
+  const csvCell = value => {
+    let text = String(value == null ? '' : value);
+    // Prevent spreadsheet apps from treating names or IDs as formulas.
+    if (typeof value === 'string' && /^[\s]*[=+@-]/.test(text)) text = "'" + text;
+    return '"' + text.replace(/"/g, '""') + '"';
+  };
+  const csv = '\ufeff' + [...banner, head, ...body].map(row => row.map(csvCell).join(',')).join('\r\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'}));
   a.download = `${R.client.id}_campaign_report_${R.generated.toISOString().slice(0,10)}.csv`;
   a.click(); URL.revokeObjectURL(a.href);
+});
+
+document.addEventListener('click', async e => {
+  const button = e.target.closest('[data-toggle-campaign]');
+  if (!button) return;
+  const c = CAMPAIGNS.find(c => String(c.campaignId) === button.dataset.toggleCampaign);
+  if (!c) return;
+  const paused = !c.paused;
+  if (!confirm(paused
+    ? `Pause ${c.name}? Its saved delivery will freeze. Other campaigns and client logins stay active.`
+    : `Resume ${c.name}? Delivery continues from now, without back-filling the paused period.`)) return;
+  button.disabled = true;
+  try {
+    await api('admin.campaignPaused', { campaignId: c.campaignId, paused });
+    await refreshAll();
+    toast(paused ? 'Campaign paused. Client can still view its saved results.' : 'Campaign resumed from now.');
+  } catch (err) { toast(err.message); }
+  finally { button.disabled = false; }
 });
 
 /* ---------- campaign drawer ---------- */
