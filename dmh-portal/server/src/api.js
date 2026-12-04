@@ -31,7 +31,9 @@ async function requireAdmin(store, req) {
   return user;
 }
 async function allowedClients(store, user) {
-  const clients = (await store.listClients()).filter(c => c.active);
+  // Delivery state must not revoke reporting access. User.active is the
+  // separate login switch; clientCode still enforces account isolation.
+  const clients = await store.listClients();
   const scope = upper(user.clientCode);
   if (scope === 'ALL' || String(user.role).toLowerCase() === 'admin') return clients;
   const ids = scope.split(/[,\s]+/).filter(Boolean);
@@ -105,6 +107,7 @@ async function data(store, req) {
       partner: client.partner || 'Phoenix Ads',
       currency: client.currency || 'USD',
       budget: num(client.budget),
+      paused: false,
     },
     campaigns: campaigns.map(c => {
       const allRows = (byCampaign.get(String(c.campaignId)) || [])
@@ -117,6 +120,7 @@ async function data(store, req) {
       return {
         id: isNaN(+c.campaignId) ? c.campaignId : +c.campaignId,
         name: c.name,
+        paused: c.paused === true,
         billing: model,
         outcomeLabel: BILLING[model].label,
         rate: num(c.rate),
@@ -253,6 +257,7 @@ async function listCampaigns(store, req) {
     const mine = actuals.filter(a => String(a.campaignId) === String(c.campaignId));
     out.push({
       campaignId: c.campaignId, clientId: c.clientCode, name: c.name,
+      paused: c.paused === true, pausedAt: c.pausedAt || null,
       billing: normaliseBilling(c.billing), rate: c.rate, ctr: c.ctr,
       convRate: c.convRate != null ? c.convRate : (c.installRate || 0),
       outcomeLabel: BILLING[normaliseBilling(c.billing)].label,
@@ -293,6 +298,10 @@ async function saveCampaign(store, req) {
     budget: num(req.budget), startDate: iso(req.startDate), endDate: iso(req.endDate),
     objective: String(req.objective || '').trim(), shape: plan.shape,
     targets: plan.targets, plan: plan.rows,
+    paused: existing ? existing.paused === true : false,
+    pausedAt: existing ? existing.pausedAt || null : null,
+    simResumeAt: existing ? existing.simResumeAt || null : null,
+    simResumeBaseline: existing ? existing.simResumeBaseline || null : null,
   });
 
   // Simulated delivery is modelled from the FLIGHT itself, not from when the
@@ -312,28 +321,74 @@ async function saveCampaign(store, req) {
   //                                it is created (startFraction excludes the
   //                                part of today that elapsed before creation).
   //   • Flight starts in future → nothing yet (simulateDeliveryUpto returns []).
-  await store.deleteActualsByCampaignAndSource(campaignId, 'simulated');
-
-  const now = new Date();
-  // A campaign whose flight starts on the very day it is created must begin at
-  // 0 and grow from its creation moment — not snap to the current time-of-day
-  // partial. We exclude the fraction of today that elapsed before creation.
-  // A backdated flight (started on an earlier calendar day) passes 0, so its
-  // first day is counted in full.
-  const startFraction = (iso(now) === iso(req.startDate))
-    ? dayFractionFromTime(now)
-    : 0;
-  const simRows = simulateDeliveryUpto(
-    plan,
-    { clientCode, campaignId },
-    iso(now),
-    dayFractionFromTime(now),
-    null,
-    startFraction,
-  );
-  if (simRows.length) await store.upsertActuals(simRows);
+  // Delivery state belongs to this campaign, not to its client account.
+  const savedCampaign = await store.findCampaign(campaignId);
+  if (savedCampaign.paused) return Object.assign(res, { targets: plan.targets, days: plan.days });
+  // A resumed campaign retains settled rows before its resume boundary.
+  if (!savedCampaign.simResumeAt) {
+    await store.deleteActualsByCampaignAndSource(campaignId, 'simulated');
+  }
+  const simRows = campaignSimulation(plan, savedCampaign, new Date());
+  if (simRows.length) await writeSimulated(store, savedCampaign, simRows);
 
   return Object.assign(res, { targets: plan.targets, days: plan.days });
+}
+
+// Resume starts a NEW counted window. Rows before that boundary stay settled;
+// the saved same-day simulated row is added to the new window, not overwritten.
+function campaignSimulation(plan, campaign, now) {
+  const meta = { clientCode: campaign.clientCode, campaignId: campaign.campaignId };
+  if (campaign.simResumeAt) {
+    const resume = new Date(campaign.simResumeAt);
+    if (now < resume) return [];
+    const resumeDay = iso(resume);
+    const fraction = resumeDay >= campaign.startDate ? dayFractionFromTime(resume) : 0;
+    const rows = simulateDeliveryUpto(plan, meta, iso(now), dayFractionFromTime(now), resumeDay, fraction);
+    const base = campaign.simResumeBaseline;
+    return rows.map(row => {
+      if (!base || row.date !== base.date) return row;
+      const merged = Object.assign({}, row);
+      for (const key of ['spend', 'impressions', 'clicks', 'downloads']) {
+        merged[key] = num(row[key]) + num(base[key]);
+      }
+      merged.spend = Math.round(merged.spend * 100) / 100;
+      return merged;
+    });
+  }
+  const created = new Date(campaign.createdAt);
+  const fraction = !isNaN(created.getTime()) && iso(created) === campaign.startDate
+    ? dayFractionFromTime(created) : 0;
+  return simulateDeliveryUpto(plan, meta, iso(now), dayFractionFromTime(now), null, fraction);
+}
+
+async function writeSimulated(store, campaign, rows) {
+  // Partner-reported figures always take precedence, including historical dates.
+  const actuals = await store.listActuals(campaign.clientCode);
+  const partnerDates = new Set(actuals.filter(a => String(a.campaignId) === String(campaign.campaignId)
+    && a.source === 'partner-import').map(a => a.date));
+  const clean = rows.filter(row => !partnerDates.has(row.date));
+  if (clean.length) await store.upsertActuals(clean);
+}
+
+async function setCampaignPaused(store, req) {
+  await requireAdmin(store, req);
+  if (typeof req.paused !== 'boolean') throw new Error('Specify paused as true or false.');
+  const campaign = await store.findCampaign(req.campaignId);
+  if (!campaign) throw new Error('Campaign not found.');
+  if ((campaign.paused === true) === req.paused) return { campaignId: campaign.campaignId, paused: req.paused };
+  const now = new Date();
+  if (req.paused) {
+    // Freeze already-saved figures immediately. Do not regenerate during Pause.
+    await store.setCampaignDelivery(campaign.campaignId, { paused: true, pausedAt: now.toISOString() });
+  } else {
+    const actuals = await store.listActuals(campaign.clientCode);
+    const baseline = actuals.find(a => String(a.campaignId) === String(campaign.campaignId)
+      && a.date === iso(now) && a.source === 'simulated') || null;
+    await store.setCampaignDelivery(campaign.campaignId, {
+      paused: false, pausedAt: null, simResumeAt: now.toISOString(), simResumeBaseline: baseline,
+    });
+  }
+  return { campaignId: campaign.campaignId, paused: req.paused };
 }
 
 async function deleteCampaign(store, req) {
@@ -370,6 +425,8 @@ async function simTick(store, req) {
   let advanced = 0;
 
   for (const c of campaigns) {
+    // One campaign can be paused while its siblings continue delivering.
+    if (c.paused === true) continue;
     // Only process campaigns currently in flight.
     if (c.startDate > today || c.endDate < today) continue;
 
@@ -388,35 +445,11 @@ async function simTick(store, req) {
       startDate: c.startDate, endDate: c.endDate, shape: c.shape,
     });
 
-    // Generate simulated data for the elapsed flight: every day from the
-    // flight start up to today, with today scaled by the current time-of-day
-    // fraction so figures tick up intra-day. Simulation follows the FLIGHT,
-    // not the date the campaign was entered into the portal — a partner
-    // delivers against the flight, so a backdated campaign shows the delivery
-    // that has already happened. Past days are deterministic (same PRNG,
-    // dayFraction=1) and upsert on the compound key campaignId+date, so
-    // re-running a tick never duplicates or disturbs settled days.
-    //
-    // A campaign whose flight starts on the very day it was created begins at
-    // 0 and accumulates from its creation moment: startFraction excludes the
-    // part of that first day that elapsed before the campaign existed. A
-    // backdated flight (started on an earlier calendar day) passes 0, so its
-    // first day counts in full.
-    const created = c.createdAt ? new Date(c.createdAt) : null;
-    const startFraction = (created && !isNaN(created.getTime())
-      && iso(created) === iso(c.startDate))
-      ? dayFractionFromTime(created)
-      : 0;
-    const simRows = simulateDeliveryUpto(
-      plan,
-      { clientCode: c.clientCode, campaignId: c.campaignId },
-      today,
-      frac,
-      null,
-      startFraction,
-    );
+    const simRows = campaignSimulation(plan, c, now);
     if (simRows.length) {
-      await store.upsertActuals(simRows);
+      const current = await store.findCampaign(c.campaignId);
+      if (!current || current.paused || current.simResumeAt !== c.simResumeAt) continue;
+      await writeSimulated(store, c, simRows);
       advanced++;
     }
   }
@@ -482,6 +515,8 @@ async function tickStatus(store, req) {
       status = 'upcoming';
       progress = 0;
     }
+    const paused = c.paused === true;
+    if (paused) status = 'paused';
     const lastTick = _tickLog.length ? _tickLog[_tickLog.length - 1] : null;
     campaignProgress.push({
       campaignId: c.campaignId,
@@ -490,7 +525,7 @@ async function tickStatus(store, req) {
       status,
       dayFraction: Math.round(frac * 10000) / 10000,
       flightProgress: Math.round(progress * 1000) / 10,
-      lastTickAdvanced: lastTick ? (lastTick.campaignsAdvanced > 0 && isInFlight) : false,
+      lastTickAdvanced: lastTick ? (lastTick.campaignsAdvanced > 0 && isInFlight && !paused) : false,
     });
   }
 
@@ -516,6 +551,7 @@ const ROUTES = {
   'admin.campaigns': listCampaigns,
   'admin.saveCampaign': saveCampaign,
   'admin.deleteCampaign': deleteCampaign,
+  'admin.campaignPaused': setCampaignPaused,
   'admin.previewPlan': previewPlan,
   'admin.importActuals': importActuals,
   'admin.simTick': simTick,
