@@ -3,7 +3,8 @@
 const { hashPassword, verifyPassword, decoyHash, makeToken, readToken } = require('./auth');
 const { deriveTargets, buildPlan, planToDate, iso, toDate, dayCount,
         dayFractionFromTime,
-        BILLING, normaliseBilling, simulateDelivery, simulateDeliveryUpto } = require('./plan');
+        BILLING, normaliseBilling, simulateDelivery, simulateDeliveryUpto,
+        audienceFor, AUDIENCE_COVERAGE } = require('./plan');
 
 // Tick monitoring state from server.js (in-process reference)
 let _tickLog = [];
@@ -16,6 +17,9 @@ function attachTickState(tickLog, getNextTickTime) {
 const upper = s => String(s || '').trim().toUpperCase();
 const lower = s => String(s || '').trim().toLowerCase();
 const num = v => { const n = Number(String(v).replace(/[, %$]/g, '')); return isFinite(n) ? n : 0; };
+// Same read, but a missing/blank value stays null instead of becoming 0 — used
+// where "not reported" and "reported as zero" mean different things (reach).
+const numOrNull = v => (v == null || v === '' ? null : num(v));
 const BAD_LOGIN = 'Email or password is incorrect.';
 
 /* ── guards ───────────────────────────────────────────────────────────── */
@@ -31,8 +35,7 @@ async function requireAdmin(store, req) {
   return user;
 }
 async function allowedClients(store, user) {
-  // Delivery state must not revoke reporting access. User.active is the
-  // separate login switch; clientCode still enforces account isolation.
+  // Delivery status never revokes reporting scope. User.active is the login switch.
   const clients = await store.listClients();
   const scope = upper(user.clientCode);
   if (scope === 'ALL' || String(user.role).toLowerCase() === 'admin') return clients;
@@ -107,13 +110,16 @@ async function data(store, req) {
       partner: client.partner || 'Phoenix Ads',
       currency: client.currency || 'USD',
       budget: num(client.budget),
-      paused: false,
     },
     campaigns: campaigns.map(c => {
       const allRows = (byCampaign.get(String(c.campaignId)) || [])
         .sort((a, b) => a.date.localeCompare(b.date));
+      // Element 5 is the CUMULATIVE unique reach the partner has reported up
+      // to and including that day — a running total, not a daily figure, and
+      // null (shown as a dash) when nothing has been reported for the day.
       const rows = allRows
-        .map(a => [idx(a.date), num(a.impressions), num(a.clicks), num(a.spend), num(a.downloads)]);
+        .map(a => [idx(a.date), num(a.impressions), num(a.clicks), num(a.spend), num(a.downloads),
+                   a.reach == null || a.reach === '' ? null : num(a.reach)]);
       const hasPartnerReport = allRows.some(a => a.source === 'partner-import');
       const hasSimulated = allRows.some(a => a.source === 'simulated');
       const model = normaliseBilling(c.billing);
@@ -128,6 +134,9 @@ async function data(store, req) {
         start: iso(c.startDate),
         end: iso(c.endDate),
         rows,                                    // delivered, from the partner
+        // People the plan can possibly reach: stored on the campaign when it
+        // was set up, otherwise derived from the plan's impressions.
+        audience: (numOrNull(c.audience) > 0 ? numOrNull(c.audience) : audienceFor(c.plan || [])),
         plan: (c.plan || []).map(p => [idx(p.date), p.impressions, p.clicks, p.spend, p.downloads]),
         targets: c.targets || null,              // whole-flight targets
         planToDate: planToDate(c.plan || [], today),
@@ -292,35 +301,26 @@ async function saveCampaign(store, req) {
     convRate, startDate: req.startDate, endDate: req.endDate, shape: req.shape,
   });
 
+  // Audience size: what the media partner quotes as the addressable pool for
+  // this buy. Optional — when it is not supplied it is derived from the plan,
+  // so the dashboard's Audience % column always has a denominator.
+  const audience = numOrNull(req.audience) > 0
+    ? Math.round(numOrNull(req.audience))
+    : audienceFor(plan.rows);
+
   const res = await store.upsertCampaign({
     campaignId, clientCode, name: String(req.name).trim(), billing,
     rate: num(req.rate), ctr: num(req.ctr), convRate,
     budget: num(req.budget), startDate: iso(req.startDate), endDate: iso(req.endDate),
     objective: String(req.objective || '').trim(), shape: plan.shape,
-    targets: plan.targets, plan: plan.rows,
+    targets: plan.targets, plan: plan.rows, audience,
     paused: existing ? existing.paused === true : false,
     pausedAt: existing ? existing.pausedAt || null : null,
     simResumeAt: existing ? existing.simResumeAt || null : null,
     simResumeBaseline: existing ? existing.simResumeBaseline || null : null,
+    simResumeReach: existing ? existing.simResumeReach || 0 : 0,
   });
 
-  // Simulated delivery is modelled from the FLIGHT itself, not from when the
-  // campaign was entered into the dashboard. A media partner delivers against
-  // the flight dates, so a campaign whose flight already started (even if it
-  // is only being added to the portal today) must show the delivery that has
-  // already elapsed — from the flight start date up to right now — rather than
-  // an empty report.
-  //
-  // First clear any previous simulated rows (e.g. the flight dates changed on
-  // an edit), then regenerate immediately so the report is populated the
-  // moment the campaign is saved — no waiting for the next 30-minute tick.
-  //
-  //   • Flight already started  → fills every elapsed day, today scaled by the
-  //                               current time-of-day fraction.
-  //   • Flight starts today      → starts at 0 and accumulates from the moment
-  //                                it is created (startFraction excludes the
-  //                                part of today that elapsed before creation).
-  //   • Flight starts in future → nothing yet (simulateDeliveryUpto returns []).
   // Delivery state belongs to this campaign, not to its client account.
   const savedCampaign = await store.findCampaign(campaignId);
   if (savedCampaign.paused) return Object.assign(res, { targets: plan.targets, days: plan.days });
@@ -345,13 +345,31 @@ function campaignSimulation(plan, campaign, now) {
     const fraction = resumeDay >= campaign.startDate ? dayFractionFromTime(resume) : 0;
     const rows = simulateDeliveryUpto(plan, meta, iso(now), dayFractionFromTime(now), resumeDay, fraction);
     const base = campaign.simResumeBaseline;
+    // Keep the uploaded reach model's audience and saturation constants,
+    // but count only this active window. Calendar dates during the pause
+    // must not create new unique users when simulation resumes.
+    const audience = audienceFor(plan.rows);
+    const totalImpressions = plan.rows.reduce((sum, row) => sum + num(row.impressions), 0);
+    const saturation = totalImpressions / -Math.log(1 - AUDIENCE_COVERAGE);
+    const baselineReach = Math.max(0, num(campaign.simResumeReach));
+    let cumulativeActiveImpressions = 0;
+    const today = iso(now);
     return rows.map(row => {
-      if (!base || row.date !== base.date) return row;
+      const projected = plan.rows.find(p => p.date === row.date);
+      let counted = row.date === today ? dayFractionFromTime(now) : 1;
+      if (row.date === resumeDay) counted = Math.max(0, counted - fraction);
+      cumulativeActiveImpressions += num(projected && projected.impressions) * counted;
       const merged = Object.assign({}, row);
-      for (const key of ['spend', 'impressions', 'clicks', 'downloads']) {
-        merged[key] = num(row[key]) + num(base[key]);
+      if (base && row.date === base.date) {
+        for (const key of ['spend', 'impressions', 'clicks', 'downloads']) {
+          merged[key] = num(row[key]) + num(base[key]);
+        }
+        merged.spend = Math.round(merged.spend * 100) / 100;
       }
-      merged.spend = Math.round(merged.spend * 100) / 100;
+      merged.reach = saturation > 0
+        ? Math.max(baselineReach, Math.round(audience - Math.max(0, audience - baselineReach)
+          * Math.exp(-cumulativeActiveImpressions / saturation)))
+        : baselineReach;
       return merged;
     });
   }
@@ -384,8 +402,12 @@ async function setCampaignPaused(store, req) {
     const actuals = await store.listActuals(campaign.clientCode);
     const baseline = actuals.find(a => String(a.campaignId) === String(campaign.campaignId)
       && a.date === iso(now) && a.source === 'simulated') || null;
+    const reached = actuals.filter(a => String(a.campaignId) === String(campaign.campaignId)
+      && a.date <= iso(now) && a.reach != null && a.reach !== '')
+      .sort((a, b) => b.date.localeCompare(a.date));
     await store.setCampaignDelivery(campaign.campaignId, {
       paused: false, pausedAt: null, simResumeAt: now.toISOString(), simResumeBaseline: baseline,
+      simResumeReach: reached.length ? num(reached[0].reach) : 0,
     });
   }
   return { campaignId: campaign.campaignId, paused: req.paused };
@@ -481,6 +503,10 @@ async function importActuals(store, req) {
       clicks: Math.max(0, Math.round(num(r.clicks))),
       spend: Math.max(0, Math.round(num(r.spend) * 10000) / 10000),
       downloads: Math.max(0, Math.round(num(r.downloads))),
+      // Optional: partners who report unique users send a running total. If a
+      // row does not carry one the field stays null — never derived here, so a
+      // missing figure can never masquerade as a measured one.
+      reach: numOrNull(r.reach) == null ? null : Math.max(0, Math.round(num(r.reach))),
       source: String(r.source || 'partner-import'),
       importedAt: new Date().toISOString(),
     });
