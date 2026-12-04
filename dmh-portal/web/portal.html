@@ -85,6 +85,7 @@ button{cursor:pointer}
   font-weight:600; letter-spacing:.03em; vertical-align:1px}
 .badge.live{background:#E4F8F1; color:#0B7A65; border:1px solid #BFEBDF; display:inline-block}
 .badge.ended{background:#F1F3F8; color:#69728A; border:1px solid #E2E7F0}
+.badge.paused{background:#FFF4E6; color:#9A5B12; border:1px solid #F7E0C0}
 .badge.soon{background:#FFF4E6; color:#9A5B12; border:1px solid #F7E0C0}
 .err-bar{background:#FEF2F4; color:#B4243F; border:1px solid #F9D4DC; border-radius:var(--radius);
   padding:11px 16px; font-size:13px; margin-bottom:16px; display:flex; gap:10px; align-items:center}
@@ -234,7 +235,7 @@ tfoot td:first-child{text-align:left}
 </div>
 <header class="topbar">
   <div class="brand">
-    <div class="mark" id="brandMark"><img id="brandLogo" src="logo.png" alt="Digital Media Hawkers"><span>DM</span></div>
+    <div class="mark" id="brandMark"><img id="brandLogo" src="logo.png" width="152" height="162" alt="Digital Media Hawkers"><span>DM</span></div>
     <div><div class="brand-name">Digital Media Hawkers</div><div class="brand-sub">Client reporting</div></div>
   </div>
   <div class="client-tag">
@@ -458,13 +459,13 @@ function signOut(){
 }
 document.getElementById('btnOut').addEventListener('click', () => signOut());
 /* Brand mark: logo.png sits next to this file. If it is missing or fails to
-   load, the tile falls back to the initials instead of showing a broken icon. */
+   load, the tile shows the initials instead of a broken image. */
 (function(){
   const img = document.getElementById('brandLogo'), box = document.getElementById('brandMark');
   if (!img || !box) return;
   const drop = () => box.classList.add('no-logo');
-  img.addEventListener('error', drop);
   img.addEventListener('load', () => box.classList.remove('no-logo'));
+  img.addEventListener('error', drop);
   if (img.complete && img.naturalWidth === 0) drop();
 })();
 
@@ -579,7 +580,7 @@ const METRICS = {
   // Reach is NOT additive day to day, so it is plotted as the running
   // cumulative unique audience inside the window (a saturating curve).
   reach:       {label:'Reach',       color:'#0F766E', fmt:int, axis:compact, mode:'cum'},
-  freq:        {label:'Frequency',   color:'#B45309', fmt:v => v==null?'–':nf2.format(v)+'×', axis:v => v.toFixed(1)+'×'},
+  freq:        {label:'Frequency',   color:'#B45309', fmt:v => v==null?'–':nf2.format(v)+'×', axis:v => v.toFixed(1)+''},
 };
 const MKEYS = Object.keys(METRICS);
 
@@ -600,12 +601,13 @@ const state = {
 
 /** A campaign is ended, running, or not started yet — ISO strings compare correctly. */
 function statusOf(c){
+  if (c.paused === true) return 'paused';
   const today = RAW.today || RAW.endDate;
   if (c.end < today) return 'ended';
   if (c.start > today) return 'soon';
   return 'live';
 }
-const STATUS_LABEL = {ended:'Ended', live:'Live', soon:'Scheduled'};
+const STATUS_LABEL = {ended:'Ended', live:'Live', soon:'Scheduled', paused:'Paused'};
 
 /**
  * What the budget buys, and therefore what an outcome is called. A client can
@@ -990,7 +992,7 @@ const COLS = {
     {k:'id',    label:'Campaign ID'},
     {k:'d.impressions', label:'Impressions', fmt:int},
     {k:'reach',         label:'Reach',       fmt:int},
-    {k:'freq',          label:'Frequency',   fmt:v => v==null?'–':nf2.format(v)+'×'},
+    {k:'freq',          label:'Frequency',   fmt:v => v==null?'–':nf2.format(v)+''},
     {k:'reachPct',      label:'Audience %',  fmt:v => v==null?'–':pct(v)},
     {k:'d.clicks',      label:'Clicks',      fmt:int},
     {k:'d.ctr',         label:'CTR',         fmt:v => v==null?'–':pct(v)},
@@ -1006,7 +1008,7 @@ const COLS = {
     {k:'d.impressions',   label:'Impressions', fmt:int},
     {k:'pacing',          label:'Pacing', fmt:v => v==null?'–':pct(v), pace:true},
     {k:'reach',           label:'Reach', fmt:int},
-    {k:'freq',            label:'Frequency', fmt:v => v==null?'–':nf2.format(v)+'×'},
+    {k:'freq',            label:'Frequency', fmt:v => v==null?'–':nf2.format(v)+''},
     {k:'d.clicks',        label:'Clicks', fmt:int},
     {k:'d.ctr',           label:'CTR', fmt:v => v==null?'–':pct(v)},
     {k:'d.spend',         label:'Spend', fmt:money},
@@ -1085,7 +1087,7 @@ function paintTable(rows, totals){
     if (c.k === 'id') return '<td></td>';
     const v = dig(totals, c.k);
     const cls = [c.pace ? 'pace-cell' + paceClass(v) : ''].filter(Boolean).join(' ');
-    const txt = v == null ? '–' : (c.k === 'reach' ? 'Σ ' + c.fmt(v) : c.fmt(v));
+    const txt = v == null ? '–' : (c.k === 'reach' ? ' ' + c.fmt(v) : c.fmt(v));
     return `<td${cls ? ' class="' + cls + '"' : ''}>${txt}</td>`;
   }).join('') + '</tr>' : '';
   tbody.querySelectorAll('tr').forEach(tr => tr.addEventListener('click', () => {
